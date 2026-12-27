@@ -1,0 +1,111 @@
+name: pipeline
+
+# WHEN it runs
+on:
+  pull_request:          # test and build only
+    branches: [main]
+  push:                  # full pipeline after a merge
+    branches: [main]
+  workflow_dispatch:     # manual "Run workflow" button
+
+# Give every job the minimum access by default
+permissions:
+  contents: read
+
+jobs:
+  # ---------- CI: is the code safe to merge? ----------
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7        # copy the repo onto the machine
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip                     # reuse pip downloads between runs
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - run: ruff check .                # lint
+      - run: pytest --junitxml=report.xml
+      - name: Save the test report
+        if: always()                     # save it even when tests fail
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-report
+          path: report.xml
+          retention-days: 7
+
+  # ---------- BUILD: turn code into an installable file ----------
+  build-wheel:
+    needs: test                          # skipped if test fails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - run: python -m build --wheel     # creates dist/*.whl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # ---------- PACKAGE: put the wheel in an image and publish it ----------
+  publish-image:
+    needs: build-wheel
+    if: github.ref == 'refs/heads/main'  # never publish from a pull request
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write                    # lets this job push to GHCR
+    outputs:
+      image: ${{ steps.name.outputs.image }}   # pass the name to the next job
+    steps:
+      - uses: actions/checkout@v7        # needed for the Dockerfile
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel
+          path: dist
+      - name: Work out the image name
+        id: name
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"  # image names must be lowercase
+          echo "image=ghcr.io/${repo}:sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}   # created by GitHub for each run
+      - name: Build and push
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "Published \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------- CD: run the published image in "dev" and check it ----------
+  deploy-dev:
+    needs: publish-image
+    runs-on: ubuntu-latest
+    environment: dev                     # shows up under Deployments
+    permissions:
+      packages: read
+    env:
+      IMAGE: ${{ needs.publish-image.outputs.image }}
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker pull "$IMAGE"
+      - name: Smoke test
+        run: |
+          output="$(docker run --rm -e APP_ENV=dev "$IMAGE" 100 100)"
+          echo "$output"
+          echo "$output" | grep "env=dev"
+          echo "$output" | grep "result=MATCH"

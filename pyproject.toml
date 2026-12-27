@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rowcheck"
+description = "Tiny app for learning GitHub Actions"
+requires-python = ">=3.11"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "build"]
+
+[tool.setuptools.dynamic]
+version = { attr = "rowcheck.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
